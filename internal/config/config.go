@@ -61,7 +61,7 @@ func Load() (*Config, error) {
 	}
 
 	if fc.SFTPUser == "" {
-		return nil, fmt.Errorf("sftp_user not set — run 'sosget configure'")
+		return nil, fmt.Errorf("sftp_user not set - run 'sosget configure'")
 	}
 
 	cfg := &Config{SFTPUser: fc.SFTPUser, DownloadDir: fc.DownloadDir, TwoFADevice: fc.TwoFADevice}

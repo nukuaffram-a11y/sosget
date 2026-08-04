@@ -122,15 +122,15 @@ func Connect(cfg Config) (*Client, error) {
 // key recorded (trust-on-first-use); a key that later changes is rejected,
 // which is what protects against man-in-the-middle attacks.
 func knownHostsCallback() (ssh.HostKeyCallback, error) {
-	home, err := os.UserHomeDir()
+	cfgDir, err := os.UserConfigDir()
 	if err != nil {
 		return nil, err
 	}
-	sshDir := filepath.Join(home, ".ssh")
-	if err := os.MkdirAll(sshDir, 0700); err != nil {
+	sosgetDir := filepath.Join(cfgDir, "sosget")
+	if err := os.MkdirAll(sosgetDir, 0700); err != nil {
 		return nil, err
 	}
-	khPath := filepath.Join(sshDir, "known_hosts")
+	khPath := filepath.Join(sosgetDir, "known_hosts")
 
 	// Ensure the file exists so knownhosts.New can open it.
 	f, err := os.OpenFile(khPath, os.O_CREATE|os.O_APPEND, 0600)
@@ -150,10 +150,10 @@ func knownHostsCallback() (ssh.HostKeyCallback, error) {
 			return nil
 		}
 		// A KeyError with non-empty Want means the host is known but the key
-		// differs — a genuine security concern, so reject.
+		// differs - a genuine security concern, so reject.
 		var keyErr *knownhosts.KeyError
 		if errors.As(err, &keyErr) && len(keyErr.Want) > 0 {
-			return fmt.Errorf("host key mismatch for %s — possible MITM; remove the old entry from %s if the server key legitimately changed", hostname, khPath)
+			return fmt.Errorf("host key mismatch for %s - possible MITM; remove the old entry from %s if the server key legitimately changed", hostname, khPath)
 		}
 		// Otherwise the host is simply unknown: record it (TOFU).
 		return appendKnownHost(khPath, hostname, key)
@@ -186,12 +186,36 @@ func CustomerPathForUser(basePath, username string) string {
 // the email's local part. Returns usernames (without "chroot-" prefix) sorted
 // best-match first. Handles suffixes like ".ext" in atul.belwal.ext@sodexo.com
 // matching the folder chroot-atul.belwal.
+// FindCustomerFolders scans basePath for chroot-* directories that fuzzy-match
+// the email. Returns usernames (without "chroot-" prefix) sorted best-match first.
+//
+// Scoring (highest wins):
+//
+//	5 - folder == localpart.domain_without_tld        (it@cloudedge.ch → it.cloudedge)
+//	4 - folder == localpart exactly                   (jorge.casado.v@gmv.com → jorge.casado.v)
+//	3 - localpart starts with folder name             (atul.belwal.ext → atul.belwal)
+//	2 - folder tokens are a subsequence of email tokens (dici-list-opssysteme → dici.opssysteme)
+//	1 - broad substring match
 func (c *Client) FindCustomerFolders(basePath, email string) ([]string, error) {
 	localPart := email
+	var domainWithoutTLD string
 	if i := strings.Index(email, "@"); i >= 0 {
 		localPart = email[:i]
+		domain := email[i+1:]
+		// Strip TLD: "cloudedge.ch" → "cloudedge", "sodexo.com" → "sodexo"
+		if j := strings.LastIndex(domain, "."); j >= 0 {
+			domainWithoutTLD = strings.ToLower(domain[:j])
+		} else {
+			domainWithoutTLD = strings.ToLower(domain)
+		}
 	}
 	needle := strings.ToLower(localPart)
+	// combined: "it.cloudedge" from "it@cloudedge.ch"
+	combined := needle
+	if domainWithoutTLD != "" {
+		combined = needle + "." + domainWithoutTLD
+	}
+	emailTokens := splitTokens(needle)
 
 	entries, err := c.sftpClient.ReadDir(basePath)
 	if err != nil {
@@ -213,10 +237,14 @@ func (c *Client) FindCustomerFolders(basePath, email string) ([]string, error) {
 
 		var score int
 		switch {
+		case username == combined:
+			score = 5 // e.g. "it.cloudedge" for "it@cloudedge.ch"
 		case username == needle:
-			score = 4 // exact
+			score = 4 // exact local-part match
 		case strings.HasPrefix(needle, username+"."):
-			score = 3 // email has extra suffix, e.g. atul.belwal.ext → atul.belwal
+			score = 3 // local part has extra suffix: atul.belwal.ext → atul.belwal
+		case tokenSubsequence(splitTokens(username), emailTokens):
+			score = 2 // e.g. "dici.opssysteme" tokens ⊆ "dici-list-opssysteme" tokens
 		case strings.HasPrefix(username, needle+"."):
 			score = 2 // folder has extra suffix
 		case strings.Contains(needle, username) || strings.Contains(username, needle):
@@ -234,6 +262,86 @@ func (c *Client) FindCustomerFolders(basePath, email string) ([]string, error) {
 		result[i] = h.username
 	}
 	return result, nil
+}
+
+// ListCustomerFolders returns every customer username under basePath (the
+// "chroot-" prefix stripped), sorted alphabetically. Unlike FindCustomerFolders
+// it does no matching - it is meant to back a "Browse folders" picker where the
+// engineer is not sure of the exact folder name and wants to search the full
+// list interactively.
+func (c *Client) ListCustomerFolders(basePath string) ([]string, error) {
+	entries, err := c.sftpClient.ReadDir(basePath)
+	if err != nil {
+		return nil, fmt.Errorf("list %s: %w", basePath, err)
+	}
+
+	var folders []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, "chroot-") {
+			continue
+		}
+		folders = append(folders, strings.TrimPrefix(name, "chroot-"))
+	}
+
+	sort.Slice(folders, func(i, j int) bool {
+		return strings.ToLower(folders[i]) < strings.ToLower(folders[j])
+	})
+	return folders, nil
+}
+
+// FilterFolders returns the subset of folders that match query. An empty query
+// returns everything. Matching is case-insensitive and token-aware: the query
+// is split on spaces, '-' and '.', and a folder matches when every query token
+// is a substring of the folder name. This lets "jane sodexo" find
+// "jane.doe.sodexo" without needing the exact ordering or separators.
+func FilterFolders(folders []string, query string) []string {
+	// Split the query on spaces, '-' and '.' into lowercase tokens.
+	tokens := strings.FieldsFunc(strings.ToLower(query), func(r rune) bool {
+		return r == ' ' || r == '-' || r == '.'
+	})
+	if len(tokens) == 0 {
+		out := make([]string, len(folders))
+		copy(out, folders)
+		return out
+	}
+
+	var out []string
+	for _, f := range folders {
+		lf := strings.ToLower(f)
+		match := true
+		for _, t := range tokens {
+			if !strings.Contains(lf, t) {
+				match = false
+				break
+			}
+		}
+		if match {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// splitTokens splits s on '-' and '.' into lowercase tokens.
+func splitTokens(s string) []string {
+	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return r == '-' || r == '.'
+	})
+}
+
+// tokenSubsequence reports whether every token in sub appears in seq in order.
+func tokenSubsequence(sub, seq []string) bool {
+	j := 0
+	for _, s := range seq {
+		if j < len(sub) && sub[j] == s {
+			j++
+		}
+	}
+	return j == len(sub)
 }
 
 // ListFiles returns all files (non-dirs) in dir, sorted newest first.

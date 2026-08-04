@@ -42,6 +42,7 @@ type sosApp struct {
 	downloadBtn    *widget.Button
 	cancelBtn      *widget.Button
 	connectBtn     *widget.Button
+	browseBtn      *widget.Button
 
 	cancelDownload context.CancelFunc
 }
@@ -49,7 +50,7 @@ type sosApp struct {
 func Run(version string) {
 	a := app.New()
 	sa := &sosApp{}
-	sa.win = a.NewWindow("sosget " + version + " — SOS Report Fetcher")
+	sa.win = a.NewWindow("sosget " + version + " - SOS Report Fetcher")
 	sa.win.Resize(fyne.NewSize(740, 580))
 	sa.win.SetMaster()
 
@@ -70,8 +71,11 @@ func (sa *sosApp) buildUI() fyne.CanvasObject {
 
 	sa.otpEntry = widget.NewPasswordEntry()
 	sa.otpEntry.SetPlaceHolder("6-digit code from your authenticator app")
+	// Browse folders needs a live SFTP session, which needs an OTP; keep the
+	// button greyed out until a code is entered (or a session is already open).
+	sa.otpEntry.OnChanged = func(string) { sa.updateBrowseState() }
 
-	sa.status = canvas.NewText("Enter customer email or username and OTP, then click Connect.", colorInfo)
+	sa.status = canvas.NewText("Enter your OTP code, then click Connect. Leave the folder blank to browse all customers.", colorInfo)
 	sa.status.TextSize = 13
 
 	sa.downloadDirLbl = widget.NewLabel(sa.downloadDirText())
@@ -82,6 +86,8 @@ func (sa *sosApp) buildUI() fyne.CanvasObject {
 	scroll.SetMinSize(fyne.NewSize(0, 300))
 
 	sa.connectBtn = widget.NewButton("Connect", sa.onConnect)
+	sa.browseBtn = widget.NewButton("📁 Browse folders", sa.onBrowse)
+	sa.updateBrowseState() // greyed out until an OTP code is entered
 	settingsBtn := widget.NewButton("⚙ Settings", sa.openSettings)
 
 	sa.downloadBtn = widget.NewButton("Download Selected", sa.onDownload)
@@ -93,9 +99,12 @@ func (sa *sosApp) buildUI() fyne.CanvasObject {
 	sa.progress = widget.NewProgressBar()
 	sa.progress.Hide()
 
+	otpItem := widget.NewFormItem("OTP code", sa.otpEntry)
+	otpItem.HintText = "Required for both username/mail and browse folder"
+
 	form := widget.NewForm(
-		widget.NewFormItem("Email / Username", sa.lookupEntry),
-		widget.NewFormItem("OTP code", sa.otpEntry),
+		otpItem,
+		widget.NewFormItem("Email / username (optional)", container.NewBorder(nil, nil, nil, sa.browseBtn, sa.lookupEntry)),
 	)
 
 	header := container.NewVBox(
@@ -119,16 +128,12 @@ func (sa *sosApp) onConnect() {
 	input := strings.TrimSpace(sa.lookupEntry.Text)
 	otp := sa.otpEntry.Text
 
-	if input == "" {
-		sa.setError("Please enter a customer email or username.")
-		return
-	}
 	if otp == "" {
 		sa.setError("Please enter your OTP code.")
 		return
 	}
 	if sa.cfg == nil {
-		sa.setError("Not configured — click ⚙ Settings first.")
+		sa.setError("Not configured - click ⚙ Settings first.")
 		return
 	}
 
@@ -143,56 +148,47 @@ func (sa *sosApp) onConnect() {
 	sa.downloadBtn.SetText("Download Selected")
 
 	go func() {
-		defer fyne.Do(func() { sa.connectBtn.Enable() })
-
-		if sa.sftpClient != nil {
-			sa.sftpClient.Close()
-			sa.sftpClient = nil
-		}
-
-		client, err := sftp.Connect(sftp.Config{
-			Host:        config.SFTPHost,
-			Port:        config.SFTPPort,
-			Username:    sa.cfg.SFTPUser,
-			Password:    sa.cfg.SFTPPass,
-			OTPCode:     otp,
-			TwoFADevice: sa.cfg.TwoFADevice,
+		defer fyne.Do(func() {
+			sa.connectBtn.Enable()
+			// If the OTP was accepted (session open) but resolving the
+			// Email/username folder failed, keep Browse folders available so
+			// the engineer can search for the right folder manually.
+			sa.updateBrowseState()
 		})
-		if err != nil {
+
+		if err := sa.establishConnection(otp); err != nil {
 			sa.setError("Connection failed: " + err.Error())
 			return
 		}
-		sa.sftpClient = client
 
-		var username string
+		// No hint typed: go straight to the folder browser.
+		if input == "" {
+			sa.openFolderPicker("")
+			return
+		}
 
-		// Auto-detect: an "@" means it's an email (fuzzy search),
-		// otherwise treat the input directly as a username.
-		if !strings.Contains(input, "@") {
-			// Direct mode: use exactly what the user typed as the folder name.
-			// CustomerPathForUser will build /customers/chroot-<username>/home/<username>
-			username = input
-		} else {
-			// Email mode: fuzzy-search chroot-* folders
+		// Email typed: fuzzy-search chroot-* folders.
+		if strings.Contains(input, "@") {
 			sa.setLoading("Searching for customer folder...")
-			candidates, err := client.FindCustomerFolders(config.SFTPBasePath, input)
+			candidates, err := sa.sftpClient.FindCustomerFolders(config.SFTPBasePath, input)
 			if err != nil {
 				sa.setError("Error scanning folders: " + err.Error())
 				return
 			}
+			// No match: fall back to the browser so the search isn't a dead end.
 			if len(candidates) == 0 {
-				sa.setError("No folder found matching " + input)
+				sa.openFolderPicker("No match for " + input + ".")
 				return
 			}
 
-			username = candidates[0]
+			username := candidates[0]
 			if len(candidates) > 1 {
 				ch := make(chan string, 1)
 				fyne.Do(func() {
 					radio := widget.NewRadioGroup(candidates, nil)
 					radio.SetSelected(candidates[0])
 					d := dialog.NewCustomConfirm(
-						"Multiple folders found — pick one",
+						"Multiple folders found - pick one",
 						"Select", "Cancel",
 						radio,
 						func(ok bool) {
@@ -210,52 +206,236 @@ func (sa *sosApp) onConnect() {
 					return
 				}
 			}
-		}
 
-		remotePath := sftp.CustomerPathForUser(config.SFTPBasePath, username)
-		sa.setLoading("Listing files at " + remotePath + "...")
-
-		files, err := client.ListFiles(remotePath)
-		if err != nil {
-			sa.setError("Error listing files: " + err.Error())
-			return
-		}
-		if len(files) == 0 {
-			sa.setError("No files found at " + remotePath)
-			return
-		}
-
-		fyne.Do(func() {
-			sa.fileList.Objects = nil
-			for _, f := range files {
-				label := fmt.Sprintf("%-60s  %8s  %s", f.Name, formatSize(f.Size), formatAge(f.ModTime))
-				check := widget.NewCheck(label, func(checked bool) {
-					if checked {
-						sa.selectedFiles = append(sa.selectedFiles, f)
-					} else {
-						n := sa.selectedFiles[:0]
-						for _, s := range sa.selectedFiles {
-							if s.Path != f.Path {
-								n = append(n, s)
-							}
-						}
-						sa.selectedFiles = n
-					}
-					count := len(sa.selectedFiles)
-					if count > 0 {
-						sa.downloadBtn.SetText(fmt.Sprintf("Download Selected (%d)", count))
-						sa.downloadBtn.Enable()
-					} else {
-						sa.downloadBtn.SetText("Download Selected")
-						sa.downloadBtn.Disable()
-					}
-				})
-				sa.fileList.Add(check)
+			if err := sa.populateFiles(username); err != nil {
+				sa.openFolderPicker("Could not open " + username + ".")
 			}
-			sa.fileList.Refresh()
-		})
-		sa.setSuccess(fmt.Sprintf("%d file(s) found — select and click Download.", len(files)))
+			return
+		}
+
+		// Plain username typed: try it directly, fall back to browsing if the
+		// folder does not exist.
+		if err := sa.populateFiles(input); err != nil {
+			sa.openFolderPicker("Folder \"" + input + "\" not found.")
+		}
 	}()
+}
+
+// populateFiles lists the files for a resolved username and rebuilds the file
+// checklist. It is shared by the Connect flow and the Browse-folders picker.
+// It must be called from a goroutine (it performs blocking SFTP I/O). It returns
+// a non-nil error when the folder could not be listed (e.g. it does not exist),
+// so callers can fall back to browsing; an existing-but-empty folder is not an
+// error.
+func (sa *sosApp) populateFiles(username string) error {
+	if sa.sftpClient == nil {
+		sa.setError("Not connected.")
+		return fmt.Errorf("not connected")
+	}
+
+	// Reset any prior selection/listing.
+	sa.selectedFiles = nil
+	fyne.Do(func() {
+		sa.fileList.Objects = nil
+		sa.fileList.Refresh()
+		sa.downloadBtn.SetText("Download Selected")
+		sa.downloadBtn.Disable()
+	})
+
+	remotePath := sftp.CustomerPathForUser(config.SFTPBasePath, username)
+	sa.setLoading("Listing files at " + remotePath + "...")
+
+	files, err := sa.sftpClient.ListFiles(remotePath)
+	if err != nil {
+		sa.setError("Error listing files: " + err.Error())
+		return err
+	}
+	if len(files) == 0 {
+		sa.setError("No files found at " + remotePath)
+		return nil
+	}
+
+	fyne.Do(func() {
+		sa.fileList.Objects = nil
+		for _, f := range files {
+			label := fmt.Sprintf("%-60s  %8s  %s", f.Name, formatSize(f.Size), formatAge(f.ModTime))
+			check := widget.NewCheck(label, func(checked bool) {
+				if checked {
+					sa.selectedFiles = append(sa.selectedFiles, f)
+				} else {
+					n := sa.selectedFiles[:0]
+					for _, s := range sa.selectedFiles {
+						if s.Path != f.Path {
+							n = append(n, s)
+						}
+					}
+					sa.selectedFiles = n
+				}
+				count := len(sa.selectedFiles)
+				if count > 0 {
+					sa.downloadBtn.SetText(fmt.Sprintf("Download Selected (%d)", count))
+					sa.downloadBtn.Enable()
+				} else {
+					sa.downloadBtn.SetText("Download Selected")
+					sa.downloadBtn.Disable()
+				}
+			})
+			sa.fileList.Add(check)
+		}
+		sa.fileList.Refresh()
+	})
+	sa.setSuccess(fmt.Sprintf("%d file(s) found - select and click Download.", len(files)))
+	return nil
+}
+
+// establishConnection opens a new SFTP session using the given OTP code and
+// stores it on sa. Any existing session is closed first. Must be called from a
+// goroutine. On success sa.sftpClient is set; the OTP field is cleared because
+// codes are single-use.
+func (sa *sosApp) establishConnection(otp string) error {
+	if sa.sftpClient != nil {
+		sa.sftpClient.Close()
+		sa.sftpClient = nil
+	}
+	client, err := sftp.Connect(sftp.Config{
+		Host:        config.SFTPHost,
+		Port:        config.SFTPPort,
+		Username:    sa.cfg.SFTPUser,
+		Password:    sa.cfg.SFTPPass,
+		OTPCode:     otp,
+		TwoFADevice: sa.cfg.TwoFADevice,
+	})
+	if err != nil {
+		return err
+	}
+	sa.sftpClient = client
+	fyne.Do(func() { sa.otpEntry.SetText("") })
+	return nil
+}
+
+// onBrowse lets the engineer search the full list of customer folders on the
+// server when they are unsure of the exact folder name. It reuses the current
+// SFTP session if one is open; otherwise it connects first (which needs an OTP
+// code). The chosen folder is then listed like a normal Connect.
+func (sa *sosApp) onBrowse() {
+	if sa.cfg == nil {
+		sa.setError("Not configured - click ⚙ Settings first.")
+		return
+	}
+
+	// If not yet connected, we need an OTP to open a session.
+	needConnect := sa.sftpClient == nil
+	otp := strings.TrimSpace(sa.otpEntry.Text)
+	if needConnect && otp == "" {
+		sa.setError("Enter your OTP code first - it's needed to connect before browsing.")
+		return
+	}
+
+	sa.connectBtn.Disable()
+	sa.browseBtn.Disable()
+
+	go func() {
+		defer fyne.Do(func() {
+			sa.connectBtn.Enable()
+			sa.updateBrowseState()
+		})
+
+		if needConnect {
+			sa.setLoading("Connecting to " + config.SFTPHost + "...")
+			if err := sa.establishConnection(otp); err != nil {
+				sa.setError("Connection failed: " + err.Error())
+				return
+			}
+		}
+
+		sa.openFolderPicker("")
+	}()
+}
+
+// openFolderPicker loads the full customer-folder list from the open session
+// and shows the searchable picker. Must run in a goroutine and assumes a
+// session is already open. An optional note is prefixed to the status line
+// (used when Connect falls back to browsing).
+func (sa *sosApp) openFolderPicker(note string) {
+	sa.setLoading("Loading customer folders...")
+	folders, err := sa.sftpClient.ListCustomerFolders(config.SFTPBasePath)
+	if err != nil {
+		sa.setError("Error listing folders: " + err.Error())
+		return
+	}
+	if len(folders) == 0 {
+		sa.setError("No customer folders found under " + config.SFTPBasePath)
+		return
+	}
+
+	msg := fmt.Sprintf("%d customer folder(s) - search and pick one.", len(folders))
+	if note != "" {
+		msg = note + " " + msg
+	}
+	sa.setSuccess(msg)
+	sa.showFolderPicker(folders)
+}
+
+// showFolderPicker presents a searchable, scrollable list of customer folders.
+// Typing in the search box filters the list live (token-aware, case-insensitive).
+// Selecting a folder and clicking Select fills the lookup field and lists its
+// files.
+func (sa *sosApp) showFolderPicker(folders []string) {
+	fyne.Do(func() {
+		filtered := sftp.FilterFolders(folders, "")
+		var selected string
+
+		list := widget.NewList(
+			func() int { return len(filtered) },
+			func() fyne.CanvasObject { return widget.NewLabel("template") },
+			func(i widget.ListItemID, o fyne.CanvasObject) {
+				if i >= 0 && i < len(filtered) {
+					o.(*widget.Label).SetText(filtered[i])
+				}
+			},
+		)
+
+		search := widget.NewEntry()
+		search.SetPlaceHolder("Type to search folders (e.g. jane sodexo)…")
+
+		countLbl := widget.NewLabel(fmt.Sprintf("%d folder(s)", len(filtered)))
+
+		selectAndList := func() {
+			if selected == "" {
+				return
+			}
+			sa.lookupEntry.SetText(selected)
+			go sa.populateFiles(selected)
+		}
+
+		list.OnSelected = func(id widget.ListItemID) {
+			if id >= 0 && id < len(filtered) {
+				selected = filtered[id]
+			}
+		}
+
+		search.OnChanged = func(q string) {
+			filtered = sftp.FilterFolders(folders, q)
+			selected = ""
+			list.UnselectAll()
+			list.Refresh()
+			countLbl.SetText(fmt.Sprintf("%d folder(s)", len(filtered)))
+		}
+
+		top := container.NewVBox(search, countLbl)
+		content := container.NewBorder(top, nil, nil, nil, list)
+
+		d := dialog.NewCustomConfirm(
+			"Browse customer folders", "Select", "Cancel",
+			content,
+			func(ok bool) {
+				if ok {
+					selectAndList()
+				}
+			}, sa.win)
+		d.Resize(fyne.NewSize(560, 560))
+		d.Show()
+	})
 }
 
 // maxConcurrentDownloads caps how many files transfer in parallel.
@@ -357,7 +537,7 @@ func (sa *sosApp) onDownload() {
 					sa.setError("Error: " + firstErr.Error())
 				}
 			default:
-				sa.setSuccess(fmt.Sprintf("Done — %d file(s) saved to %s", len(files), destDir))
+				sa.setSuccess(fmt.Sprintf("Done - %d file(s) saved to %s", len(files), destDir))
 			}
 		}()
 	}
@@ -451,6 +631,20 @@ func (sa *sosApp) setStatus(msg string)  { sa.setStatusColor(msg, colorInfo) }
 func (sa *sosApp) setLoading(msg string) { sa.setStatusColor(msg, colorLoading) }
 func (sa *sosApp) setSuccess(msg string) { sa.setStatusColor(msg, colorSuccess) }
 func (sa *sosApp) setError(msg string)   { sa.setStatusColor(msg, colorError) }
+
+// updateBrowseState greys out the Browse-folders button until browsing is
+// actually possible: either an OTP code has been entered (so a session can be
+// opened) or a session is already open. Must run on the UI goroutine.
+func (sa *sosApp) updateBrowseState() {
+	if sa.browseBtn == nil {
+		return
+	}
+	if strings.TrimSpace(sa.otpEntry.Text) != "" || sa.sftpClient != nil {
+		sa.browseBtn.Enable()
+	} else {
+		sa.browseBtn.Disable()
+	}
+}
 
 func (sa *sosApp) downloadDirText() string {
 	if sa.cfg != nil && sa.cfg.DownloadDir != "" {

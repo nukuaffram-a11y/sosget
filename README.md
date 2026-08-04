@@ -1,6 +1,6 @@
 # sosget
 
-Desktop tool for Scality support engineers. Given a customer email or SSO username, it connects to the Scality SFTP server, lists the files in their folder sorted by date, and lets you select and download them — all from a native GUI window.
+Desktop tool for Scality support engineers. It connects to the Scality SFTP server, lists the files in a customer folder sorted by date, and lets you select and download them - all from a native GUI window. You can jump straight to a folder by typing a customer email or SSO username, or browse and search the full list of customer folders when you are not sure of the exact name.
 
 ---
 
@@ -15,7 +15,7 @@ Verify:
 go version
 ```
 
-### Platform dependencies (required by the GUI framework — Fyne)
+### Platform dependencies (required by the GUI framework - Fyne)
 
 Fyne renders natively using OpenGL and requires a C compiler and system graphics libraries.
 
@@ -26,7 +26,7 @@ Install Xcode Command Line Tools:
 xcode-select --install
 ```
 
-That's it — no extra libraries needed.
+That's it - no extra libraries needed.
 
 #### Linux
 
@@ -78,7 +78,7 @@ go build -o sosget ./cmd/sosget
 
 ---
 
-## First run — configuration
+## First run - configuration
 
 Run the binary once to open the GUI:
 
@@ -92,12 +92,12 @@ On first launch the **Settings** dialog opens automatically. Fill in:
 | Field | Value |
 |---|---|
 | SFTP Username | Your Scality SSO username (e.g. `jane.doe`) |
-| SFTP Password | Your Scality SSO password — stored in the OS keychain, never on disk |
+| SFTP Password | Your Scality SSO password - stored in the OS keychain, never on disk |
 | Download folder | Where downloaded files will be saved (defaults to `~/Downloads`) |
 
 Click **Save**. Settings are written to:
 
-- **macOS / Linux**: `~/.config/sosget/config.json` (username + folder only — password goes to the OS keychain)
+- **macOS / Linux**: `~/.config/sosget/config.json` (username + folder only - password goes to the OS keychain)
 - **Windows**: `%AppData%\sosget\config.json`
 
 To change settings later, click **⚙ Settings** in the main window.
@@ -111,18 +111,25 @@ To change settings later, click **⚙ Settings** in the main window.
    ./sosget
    ```
 
-2. In the **Email / Username** field, enter either:
+2. Open your authenticator app (e.g. Google Authenticator or OneLogin Protect) and enter the current 6-digit code in the **OTP code** field. The OTP is always required - it authenticates the session for both ways of finding a folder below.
 
-   - **An email**, e.g. `username@customer.com` — the app detects the `@`, fuzzy-matches it against the customer folders on the server, and finds the right one (offering a choice if several match).
-   - **A username**, e.g. `jane.doe` — with no `@`, the app uses it directly as the folder name, no matching.
+3. Optionally, in the **Email / username (optional)** field, enter either:
 
-3. Open your authenticator app (e.g. Google Authenticator or OneLogin Protect) and enter the current 6-digit code in the **OTP code** field.
+   - **An email**, e.g. `username@customer.com` - the app detects the `@`, fuzzy-matches it against the customer folders on the server, and finds the right one (offering a choice if several match).
+   - **A username**, e.g. `jane.doe` - with no `@`, the app uses it directly as the folder name, no matching.
 
-4. Click **Connect**.
-   - The app connects to `ftp.scality.com` using your credentials.
-   - It navigates to `/customers/chroot-{username}/home/{username}/`.
-   - Files are listed sorted newest first.
-   - The status line is colored: blue while working, green on success, red on error.
+   Leave this field blank if you don't know the exact folder - you'll get the folder browser instead (see step 4).
+
+4. Choose how to reach the folder:
+
+   - **Click Connect** to authenticate and resolve the folder:
+     - Folder typed and found -> its files are listed straight away.
+     - Field left blank, or the email/username has no match (or the folder doesn't exist) -> the **folder browser opens automatically** so you can search the full customer list. The session stays open, so no need to re-enter an OTP.
+   - **Click 📁 Browse folders** to go straight to the searchable list of every customer folder. This button is greyed out until an OTP code is entered (a code is needed to open the session); once you are connected it stays available as a shortcut.
+
+   In the folder browser, type any part of the name (case-insensitive, order doesn't matter - e.g. `jane sodexo` finds `jane.doe.sodexo`), pick a folder, and click **Select** to list its files.
+
+   Under the hood the app connects to `ftp.scality.com`, navigates to `/customers/chroot-{username}/home/{username}/`, and lists files newest first. The status line is colored: blue while working, green on success, red on error.
 
 5. Tick the files you want to download. Optionally tick **Extract after download** to automatically unpack `.tar.xz` / `.tar.gz` / `.tar` archives (file names that exceed the 255-byte filesystem limit are written with a truncated name rather than failing the whole extraction).
 
@@ -154,8 +161,8 @@ This prompts for username and password in the terminal and writes the same confi
 
 ## Notes
 
-- The SFTP host (`ftp.scality.com`), port (`22`), and base path (`/customers`) are hardcoded — they never change for Scality support use.
+- The SFTP host (`ftp.scality.com`), port (`22`), and base path (`/customers`) are hardcoded - they never change for Scality support use.
 - The server's SSH host key is verified against `~/.ssh/known_hosts`. The first connection records the key (trust-on-first-use); if the key later changes the connection is refused, which guards against man-in-the-middle attacks. If the server key legitimately changes, remove the old `ftp.scality.com` line from `~/.ssh/known_hosts`.
 - Credentials are stored in the OS keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service). The config file on disk contains only non-sensitive settings.
 - OTP codes are single-use; the field is cleared after each Connect attempt.
-- Downloaded sosreports are excluded from git by `.gitignore` — they will never be accidentally committed if you run `sosget` from inside the repo directory.
+- Downloaded sosreports are excluded from git by `.gitignore` - they will never be accidentally committed if you run `sosget` from inside the repo directory.
